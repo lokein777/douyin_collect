@@ -5,12 +5,16 @@
 # 用法: python douyin_to_collect.py
 # =================================================================
 
-from DrissionPage import ChromiumPage, ChromiumOptions
 import sqlite3
 import json
 import time
 import random
 import os
+import re
+import argparse
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
 
 # ===================== 配置区（按需修改） =====================
 
@@ -22,7 +26,8 @@ FAILED_FILE  = 'failed_ids.txt'       # 彻底失败的ID存这里
 COLLECT_API  = "https://www.douyin.com/aweme/v1/web/aweme/collect/"
 
 DELAY_BASE   = 0.5    # 每条请求基础间隔（秒）
-DELAY_JITTER = 0.35   # 随机抖动幅度（±秒），模拟人工节奏
+DELAY_JITTER = 0.3    # 均匀随机抖动幅度（秒）
+POISSON_MEAN = 0.26   # 指数分布额外等待均值（秒），形成“泊松雨滴”节奏
 BATCH_SIZE   = 50     # 每多少条小憩一次
 BATCH_REST   = (8, 15)  # 小憩时间范围（秒）
 
@@ -30,10 +35,139 @@ BATCH_REST   = (8, 15)  # 小憩时间范围（秒）
 RATE_LIMIT_CODES = {2154, 4000, 2101}
 RATE_LIMIT_REST  = 60  # 触发限流后等待（秒）
 
+BRIDGE_HOST = "127.0.0.1"
+BRIDGE_PORT = 8765
+BRIDGE_QUEUE_FILE = "bridge_queue.jsonl"
+BRIDGE_RESULT_FILE = "bridge_results.jsonl"
+VIDEO_ID_RE = re.compile(r"^\d{8,32}$")
+
 # =============================================================
 
 
+
+def next_delay_seconds():
+    """生成单次收藏后的等待时间：基础等待 + 均匀抖动 + 指数分布额外等待。"""
+    return DELAY_BASE + random.uniform(0, DELAY_JITTER) + random.expovariate(1 / POISSON_MEAN)
+
+
+def normalize_video_ids(video_ids):
+    """校验、去重并保持前端勾选顺序，只接受纯数字 aweme/video id。"""
+    seen = set()
+    normalized = []
+    for raw in video_ids or []:
+        vid = str(raw).strip()
+        if not VIDEO_ID_RE.fullmatch(vid) or vid in seen:
+            continue
+        seen.add(vid)
+        normalized.append(vid)
+    return normalized
+
+
+def append_jsonl(path, payload):
+    record = dict(payload)
+    record.setdefault('ts', datetime.now(timezone.utc).isoformat())
+    with open(path, 'a', encoding='utf-8') as f:
+        f.write(json.dumps(record, ensure_ascii=False) + '\n')
+
+
+def build_bridge_plan(video_ids):
+    """
+    本地全栈桥接层的调度核心：
+    - Python 负责校验、去重、过滤 done_ids、生成随机节奏和落盘；
+    - 浏览器 userscript 负责在抖音页面上下文执行 fetch，保留 Cookie/签名能力。
+    """
+    done_ids = load_done_ids(DONE_FILE)
+    accepted = [vid for vid in normalize_video_ids(video_ids) if vid not in done_ids]
+    delays = [round(next_delay_seconds() * 1000) for _ in accepted]
+    batch_id = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
+    append_jsonl(BRIDGE_QUEUE_FILE, {
+        'event': 'batch_created',
+        'batch_id': batch_id,
+        'count': len(accepted),
+        'video_ids': accepted,
+        'delays_ms': delays,
+    })
+    return {'batch_id': batch_id, 'video_ids': accepted, 'delays_ms': delays, 'skipped_done': len(normalize_video_ids(video_ids)) - len(accepted)}
+
+
+def record_bridge_result(payload):
+    """接收前端实际收藏结果，写入 done/failed，与 Python 主脚本共享断点文件。"""
+    video_id = str(payload.get('video_id', '')).strip()
+    if not VIDEO_ID_RE.fullmatch(video_id):
+        raise ValueError('invalid video_id')
+
+    status = payload.get('status')
+    code = payload.get('status_code')
+    ok = status == 'success' or code in (0, 3, '0', '3')
+
+    append_jsonl(BRIDGE_RESULT_FILE, payload)
+    target_file = DONE_FILE if ok else FAILED_FILE
+    with open(target_file, 'a', encoding='utf-8') as f:
+        f.write(video_id + '\n')
+    return {'ok': True, 'saved_to': target_file}
+
+
+class CollectBridgeHandler(BaseHTTPRequestHandler):
+    server_version = 'DouyinCollectBridge/1.0'
+
+    def log_message(self, fmt, *args):
+        print(f"[bridge] {self.address_string()} - " + fmt % args)
+
+    def _send_json(self, status, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Access-Control-Allow-Origin', 'https://www.douyin.com')
+        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+        self.send_header('Vary', 'Origin')
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        self._send_json(204, {})
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path == '/health':
+            self._send_json(200, {'ok': True, 'service': 'douyin_collect_bridge'})
+        else:
+            self._send_json(404, {'ok': False, 'error': 'not found'})
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        length = int(self.headers.get('Content-Length', '0') or 0)
+        try:
+            payload = json.loads(self.rfile.read(length).decode('utf-8') or '{}')
+            if path == '/api/batch':
+                self._send_json(200, {'ok': True, **build_bridge_plan(payload.get('video_ids', []))})
+            elif path == '/api/result':
+                self._send_json(200, record_bridge_result(payload))
+            else:
+                self._send_json(404, {'ok': False, 'error': 'not found'})
+        except Exception as exc:
+            self._send_json(400, {'ok': False, 'error': str(exc)})
+
+
+def run_bridge_server(host=BRIDGE_HOST, port=BRIDGE_PORT):
+    """启动给 douyin_batch_v0.5.js 调用的本地 Python 后端。"""
+    server = ThreadingHTTPServer((host, port), CollectBridgeHandler)
+    print("\n" + "★" * 55)
+    print(f"  🌉 Douyin Collect Bridge 已启动: http://{host}:{port}")
+    print("  前端 userscript 会把勾选 ID 发到这里，Python 负责队列/节奏/结果落盘。")
+    print("  收藏请求仍由抖音页面内 fetch 执行，以保留 Cookie 和签名上下文。")
+    print("★" * 55 + "\n")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[Ctrl+C] Bridge 已停止")
+    finally:
+        server.server_close()
+
 def init_browser():
+    from DrissionPage import ChromiumPage, ChromiumOptions
+
     co = ChromiumOptions()
     co.set_user_data_path(USER_DATA)
     page = ChromiumPage(co)
@@ -160,8 +294,9 @@ def main():
                     print(f"{pos} ❌ code={code} | {display_title}")
                     print(f"          响应: {result}")
 
-                # 随机间隔，模拟人工节奏
-                delay = max(0.2, DELAY_BASE + random.uniform(-0.15, DELAY_JITTER))
+                # 随机间隔：基础等待 + 均匀抖动 + 指数分布额外等待
+                # 指数分布对应泊松过程的到达间隔，比固定 sleep 更接近自然操作节奏。
+                delay = next_delay_seconds()
                 time.sleep(delay)
 
                 # 每 BATCH_SIZE 条小憩
@@ -191,4 +326,13 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description='抖音批量收藏：CLI 迁移工具 / 本地全栈 Bridge 后端')
+    parser.add_argument('--server', action='store_true', help='启动给 douyin_batch_v0.5.js 调用的本地 HTTP 后端')
+    parser.add_argument('--host', default=BRIDGE_HOST, help='Bridge 监听地址，默认 127.0.0.1')
+    parser.add_argument('--port', type=int, default=BRIDGE_PORT, help='Bridge 监听端口，默认 8765')
+    args = parser.parse_args()
+
+    if args.server:
+        run_bridge_server(args.host, args.port)
+    else:
+        main()

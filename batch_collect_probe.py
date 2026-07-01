@@ -29,6 +29,8 @@ LIST_API    = "https://www.douyin.com/aweme/v1/web/collects/list/"
 
 N_PER_TEST  = 3   # 每个候选格式测试几个全新ID
 
+PROBE_ENABLED = False  # 默认屏蔽：诊断脚本会真实消耗收藏动作，需要人工改 True 才能运行。
+
 # ===================================================
 
 
@@ -148,6 +150,9 @@ def verify_in_collect_list(page, target_ids, count=50):
 # ============ 主流程 ============
 
 def main():
+    if not PROBE_ENABLED:
+        raise SystemExit('Batch collect probe · PY 已默认屏蔽；如确需诊断，请人工将 PROBE_ENABLED 改为 True。')
+
     print("=" * 60)
     print("  🔬 抖音收藏接口 批量参数 探测脚本")
     print("  目的：测试 aweme/collect/ 是否支持一次性传多个ID")
